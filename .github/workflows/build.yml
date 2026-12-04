@@ -1,0 +1,73 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Rung 1 is a toolchain proof: build the framework's own proven
+      # Android game (WarioWare: Twisted!) from pinned sources, before
+      # the Boktai variant exists. Later rungs swap the game.
+      - name: Clone WarioWareTwistedRecomp (pinned, with submodules)
+        run: |
+          git clone https://github.com/mstan/WarioWareTwistedRecomp.git ww
+          cd ww
+          git checkout ebf84b374f8528f10dbf56219b65d5590dca23a1
+          git submodule update --init --recursive
+
+      - name: Install NDK and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.1.12297006"
+          if "$SDKMANAGER" "cmake;3.30.3"; then
+            echo "GBA_CMAKE_VERSION=3.30.3" >> "$GITHUB_ENV"
+          else
+            "$SDKMANAGER" "cmake;3.31.0"
+            echo "GBA_CMAKE_VERSION=3.31.0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Decode the fixed project keystore
+        run: |
+          base64 -d boktai-debug.keystore.b64 > "$RUNNER_TEMP/boktai.jks"
+          echo "GBA_KEYSTORE=$RUNNER_TEMP/boktai.jks" >> "$GITHUB_ENV"
+
+      - name: Build the APK (debug profile, fixed key, arm64 only)
+        working-directory: ww/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon \
+            -PgbaAbis=arm64-v8a \
+            -PgbaCmakeVersion="$GBA_CMAKE_VERSION" \
+            -PgbaNativeJobs=4 \
+            -PgbaKeystore="$GBA_KEYSTORE" \
+            -PgbaKeystorePassword=android \
+            -PgbaKeyAlias=androiddebugkey \
+            -PgbaKeyPassword=android
+
+      - name: Attach the APK to a build release
+        run: |
+          APK=$(ls ww/android/app/build/outputs/apk/debug/*.apk | head -1)
+          echo "Built: $APK"
+          cp "$APK" boktaidroid-rung1.apk
+          gh release create "build-${{ github.run_number }}" \
+            boktaidroid-rung1.apk \
+            --title "build-${{ github.run_number }}" \
+            --notes "Rung 1 toolchain proof: WarioWare: Twisted! Android build from the pinned gbarecomp framework. The APK contains no ROM or BIOS; it asks for the player's own files on first launch."
+        env:
+          GH_TOKEN: ${{ github.token }}
